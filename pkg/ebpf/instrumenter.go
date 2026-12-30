@@ -464,11 +464,11 @@ type uprobeModule struct {
 	probes    []map[string][]*ebpfcommon.ProbeDesc
 }
 
-func (i *instrumenter) uprobeModules(p Tracer, pid app.PID, maps []*procfs.ProcMap, exePath string, exeIno uint64, log *slog.Logger) map[uint64]*uprobeModule {
+func (i *instrumenter) uprobeModules(p Tracer, pid app.PID, maps []*procfs.ProcMap, exePath string, exeTarget string, exeIno uint64, log *slog.Logger) map[uint64]*uprobeModule {
 	modules := map[uint64]*uprobeModule{}
 
 	for lib, pMap := range p.UProbes() {
-		baseLib, selected, err := matchVersionedUprobeLibrary(lib, maps)
+		baseLib, selected, err := matchVersionedUprobeLibrary(lib, maps, exeTarget)
 		if err != nil {
 			log.Warn("invalid version annotation for uprobe library", "lib", lib, "error", err)
 			continue
@@ -580,7 +580,7 @@ func missingUprobeLibraryPrerequisite(lib string, maps []*procfs.ProcMap) (strin
 	return "", true
 }
 
-func matchVersionedUprobeLibrary(name string, maps []*procfs.ProcMap) (string, bool, error) {
+func matchVersionedUprobeLibrary(name string, maps []*procfs.ProcMap, exeTarget string) (string, bool, error) {
 	baseName, constraints, hasConstraint, err := parseVersionAnnotation(name)
 	if err != nil {
 		return "", false, err
@@ -590,12 +590,15 @@ func matchVersionedUprobeLibrary(name string, maps []*procfs.ProcMap) (string, b
 		return baseName, true, nil
 	}
 
-	libMap := procs.LibPath(baseName, maps)
-	if libMap == nil {
+	versionPath := exeTarget
+	if libMap := procs.LibPath(baseName, maps); libMap != nil {
+		versionPath = libMap.Pathname
+	}
+	if versionPath == "" {
 		return baseName, false, nil
 	}
 
-	libVersion, ok := versionFromPath(libMap.Pathname)
+	libVersion, ok := versionFromPath(versionPath)
 	if !ok {
 		return baseName, false, nil
 	}
@@ -660,6 +663,15 @@ func versionFromPath(path string) (*version.Version, bool) {
 	return nil, false
 }
 
+func resolveExeTarget(exePath string) string {
+	target, err := os.Readlink(exePath)
+	if err != nil {
+		return ""
+	}
+
+	return target
+}
+
 func resolveExePath(pid app.PID) (string, uint64, error) {
 	exePath := fmt.Sprintf("/proc/%d/exe", pid)
 
@@ -721,10 +733,11 @@ func (i *instrumenter) uprobes(pid app.PID, p Tracer, maps []*procfs.ProcMap) er
 	if err != nil {
 		return err
 	}
+	exeTarget := resolveExeTarget(exePath)
 
 	// Group all uprobes by module they should attach to.
 	// Eg. node ssl and runtime probes attach to the same binary
-	modules := i.uprobeModules(p, pid, maps, exePath, exeIno, log)
+	modules := i.uprobeModules(p, pid, maps, exePath, exeTarget, exeIno, log)
 
 	for instrumentedIno, m := range modules {
 		// We've already instrumented this module for the executable we have in hand, likely another earlier PID
@@ -803,10 +816,11 @@ func (i *instrumenter) usdtProbes(pid app.PID, ns uint32, p Tracer, maps []*proc
 	if err != nil {
 		return err
 	}
+	exeTarget := resolveExeTarget(exePath)
 
 	var usdtClosers []io.Closer
 	for lib, probes := range probesByLib {
-		baseLib, selected, err := matchVersionedUprobeLibrary(lib, maps)
+		baseLib, selected, err := matchVersionedUprobeLibrary(lib, maps, exeTarget)
 		if err != nil {
 			ilog().Warn("invalid version annotation for USDT library", "lib", lib, "error", err)
 			continue

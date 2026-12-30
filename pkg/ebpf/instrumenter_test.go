@@ -847,7 +847,7 @@ func TestRubyUprobeLibraryIsGatedBelowRuby4(t *testing.T) {
 		{name: "ruby 4.0 is skipped", path: "/usr/local/lib/libruby.so.4.0.1", selected: false},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			base, selected, err := matchVersionedUprobeLibrary("libruby[< 4.0]", makeProcMaps(tc.path))
+			base, selected, err := matchVersionedUprobeLibrary("libruby[< 4.0]", makeProcMaps(tc.path), "")
 			require.NoError(t, err)
 			assert.Equal(t, "libruby", base)
 			assert.Equal(t, tc.selected, selected)
@@ -860,6 +860,7 @@ func TestMatchVersionedUprobeLibrary(t *testing.T) {
 		"/usr/local/lib/python3.11/lib-dynload/_asyncio.cpython-311-x86_64-linux-gnu.so",
 		"/usr/lib/libpython3.14.so.1.0",
 	)
+	exeTarget := "/opt/uv/python/cpython-3.12.11-linux-aarch64-gnu/bin/python3.12"
 
 	for _, tc := range []struct {
 		name     string
@@ -899,7 +900,7 @@ func TestMatchVersionedUprobeLibrary(t *testing.T) {
 		},
 	} {
 		t.Run(tc.name, func(t *testing.T) {
-			baseLib, selected, err := matchVersionedUprobeLibrary(tc.lib, maps)
+			baseLib, selected, err := matchVersionedUprobeLibrary(tc.lib, maps, exeTarget)
 			if tc.wantErr != "" {
 				require.Error(t, err)
 				assert.Contains(t, err.Error(), tc.wantErr)
@@ -908,6 +909,71 @@ func TestMatchVersionedUprobeLibrary(t *testing.T) {
 
 			require.NoError(t, err)
 			assert.Equal(t, tc.baseLib, baseLib)
+			assert.Equal(t, tc.selected, selected)
+		})
+	}
+}
+
+func TestMatchVersionedUprobeLibraryBuiltInExecutableFallback(t *testing.T) {
+	const (
+		staticCPython312 = "/opt/uv/python/cpython-3.12.11-linux-aarch64-gnu/bin/python3.12"
+		systemCPython311 = "/usr/bin/python3.11"
+		versionlessExe   = "/opt/runtime/current/python"
+	)
+
+	for _, tc := range []struct {
+		name      string
+		lib       string
+		exeTarget string
+		selected  bool
+	}{
+		{
+			name:      "static CPython 3.12 selects modern asyncio",
+			lib:       "_asyncio[>= 3.12]",
+			exeTarget: staticCPython312,
+			selected:  true,
+		},
+		{
+			name:      "static CPython 3.12 skips legacy asyncio",
+			lib:       "_asyncio[< 3.12]",
+			exeTarget: staticCPython312,
+		},
+		{
+			name:      "CPython 3.11 selects legacy asyncio",
+			lib:       "_asyncio[< 3.12]",
+			exeTarget: systemCPython311,
+			selected:  true,
+		},
+		{
+			name:      "CPython 3.11 skips modern asyncio",
+			lib:       "_asyncio[>= 3.12]",
+			exeTarget: systemCPython311,
+		},
+		{
+			name:      "unversioned executable skips versioned asyncio",
+			lib:       "_asyncio[>= 3.12]",
+			exeTarget: versionlessExe,
+		},
+		{
+			name:      "unversioned asyncio still selected",
+			lib:       "_asyncio",
+			exeTarget: versionlessExe,
+			selected:  true,
+		},
+		{
+			name:      "missing executable target skips versioned asyncio",
+			lib:       "_asyncio[>= 3.12]",
+			exeTarget: "",
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			mapsPath := tc.exeTarget
+			if mapsPath == "" {
+				mapsPath = versionlessExe
+			}
+			base, selected, err := matchVersionedUprobeLibrary(tc.lib, makeProcMaps(mapsPath), tc.exeTarget)
+			require.NoError(t, err)
+			assert.Equal(t, "_asyncio", base)
 			assert.Equal(t, tc.selected, selected)
 		})
 	}
@@ -930,7 +996,9 @@ func TestUprobeModulesRespectsVersionedLibraryAnnotations(t *testing.T) {
 		},
 	}
 
-	modules := i.uprobeModules(&tracer, 123, maps, "/proc/123/exe", 42, slog.Default())
+	modules := i.uprobeModules(
+		&tracer, 123, maps, "/proc/123/exe", "/usr/bin/python3.12", 42, slog.Default(),
+	)
 
 	require.Len(t, modules, 1)
 	module := modules[42]
@@ -947,6 +1015,90 @@ func TestUprobeModulesRespectsVersionedLibraryAnnotations(t *testing.T) {
 	assert.Contains(t, selectedSymbols, "_asyncio_Task___init__")
 	assert.Contains(t, selectedSymbols, "task_step_legacy")
 	assert.NotContains(t, selectedSymbols, "task_step")
+}
+
+func TestUprobeModulesStaticPythonExecutableFallback(t *testing.T) {
+	tracer := stubTracer{
+		uprobes: map[string]map[string][]*ebpfcommon.ProbeDesc{
+			"_asyncio": {
+				"_asyncio_Task___init__": {{}},
+			},
+			"_asyncio[< 3.12]": {
+				"task_step_legacy": {{}},
+			},
+			"_asyncio[>= 3.12]": {
+				"task_step": {{}},
+			},
+		},
+	}
+
+	for _, tc := range []struct {
+		name            string
+		exeTarget       string
+		wantProbeMaps   int
+		wantSymbols     []string
+		unwantedSymbols []string
+	}{
+		{
+			name:            "static CPython 3.12 merges modern task_step with executable probes",
+			exeTarget:       "/opt/uv/python/cpython-3.12.11-linux-aarch64-gnu/bin/python3.12",
+			wantProbeMaps:   2,
+			wantSymbols:     []string{"_asyncio_Task___init__", "task_step"},
+			unwantedSymbols: []string{"task_step_legacy"},
+		},
+		{
+			name:            "CPython 3.11 merges legacy task_step with executable probes",
+			exeTarget:       "/usr/bin/python3.11",
+			wantProbeMaps:   2,
+			wantSymbols:     []string{"_asyncio_Task___init__", "task_step_legacy"},
+			unwantedSymbols: []string{"task_step"},
+		},
+		{
+			name:            "unversioned executable runs only unversioned probes",
+			exeTarget:       "/opt/runtime/current/python",
+			wantProbeMaps:   1,
+			wantSymbols:     []string{"_asyncio_Task___init__"},
+			unwantedSymbols: []string{"task_step", "task_step_legacy"},
+		},
+	} {
+		t.Run(tc.name, func(t *testing.T) {
+			i := &instrumenter{}
+			maps := makeProcMaps(tc.exeTarget)
+			modules := i.uprobeModules(
+				&tracer, 123, maps, "/proc/123/exe", tc.exeTarget, 42, slog.Default(),
+			)
+
+			require.Len(t, modules, 1)
+			module := modules[42]
+			require.NotNil(t, module)
+			assert.Equal(t, "/proc/123/exe", module.instrPath)
+			require.Len(t, module.probes, tc.wantProbeMaps)
+
+			selectedSymbols := map[string]struct{}{}
+			for _, probeMap := range module.probes {
+				for symbol := range probeMap {
+					selectedSymbols[symbol] = struct{}{}
+				}
+			}
+
+			for _, symbol := range tc.wantSymbols {
+				assert.Contains(t, selectedSymbols, symbol)
+			}
+			for _, symbol := range tc.unwantedSymbols {
+				assert.NotContains(t, selectedSymbols, symbol)
+			}
+		})
+	}
+}
+
+func TestResolveExeTargetReadsSymlinkTarget(t *testing.T) {
+	dir := t.TempDir()
+	target := "/opt/uv/python/cpython-3.12.11-linux-aarch64-gnu/bin/python3.12"
+	link := filepath.Join(dir, "exe")
+	require.NoError(t, os.Symlink(target, link))
+
+	assert.Equal(t, target, resolveExeTarget(link))
+	assert.Empty(t, resolveExeTarget(filepath.Join(dir, "missing")))
 }
 
 func TestUprobesRecordsFallbackExecutableOnceForMultipleProbeMaps(t *testing.T) {
